@@ -30,6 +30,7 @@ function getTab(tabId) {
 }
 
 function ingest(serialized, parentId, registry) {
+  if (!serialized) return null;
   const rec = {
     id: serialized.id,
     t: serialized.t,
@@ -41,16 +42,22 @@ function ingest(serialized, parentId, registry) {
     parentId,
     children: [],
     shadowRootId: serialized.shadowRootId,
+    iframeId: serialized.iframe ? serialized.iframe.id : undefined,
   };
   registry.set(rec.id, rec);
 
   if (serialized.children) {
     for (const child of serialized.children) {
-      rec.children.push(ingest(child, rec.id, registry));
+      if (child) rec.children.push(ingest(child, rec.id, registry));
     }
   }
   if (serialized.shadowRoot) {
-    ingest(serialized.shadowRoot, rec.id, registry);
+    const sid = ingest(serialized.shadowRoot, rec.id, registry);
+    if (sid) rec.shadowRootId = sid;
+  }
+  if (serialized.iframe) {
+    const iid = ingest(serialized.iframe, rec.id, registry);
+    if (iid) rec.iframeId = iid;
   }
   return rec.id;
 }
@@ -126,6 +133,15 @@ function buildTree(id, registry) {
   const node = registry.get(id);
   if (!node) return null;
   if (node.t === "text") return { t: "text", text: node.text };
+  if (node.t === "comment") return { t: "comment", text: node.text };
+  if (node.t === "shadow-root") {
+    const out = { t: "shadow-root", children: [] };
+    for (const c of node.children) {
+      const built = buildTree(c, registry);
+      if (built) out.children.push(built);
+    }
+    return out.children.length === 0 && out.t === "shadow-root" && node.children.length === 0 ? out : out;
+  }
   const out = {
     t: node.t,
     tag: node.tag,
@@ -136,7 +152,14 @@ function buildTree(id, registry) {
   };
   if (node.value !== undefined) out.value = node.value;
   if (node.checked !== undefined) out.checked = node.checked;
-  if (node.shadowRootId) out.shadow = buildTree(node.shadowRootId, registry);
+  if (node.shadowRootId) {
+    const s = buildTree(node.shadowRootId, registry);
+    if (s) out.shadow = s;
+  }
+  if (node.iframeId) {
+    const f = buildTree(node.iframeId, registry);
+    if (f) out.iframe = f;
+  }
   return out;
 }
 
@@ -151,6 +174,7 @@ function treeToHtml(node, depth = 0) {
   if (!node) return "";
   const pad = "  ".repeat(depth);
   if (node.t === "text") return pad + escapeText(node.text) + "\n";
+  if (node.t === "comment") return pad + `<!--${escapeText(node.text)}-->\n`;
   if (node.t === "shadow-root") {
     let out = `${pad}<!-- #shadow-root -->\n`;
     for (const c of node.children) out += treeToHtml(c, depth);
@@ -162,7 +186,19 @@ function treeToHtml(node, depth = 0) {
   let out = `${pad}<${node.tag}${attrs}>\n`;
   if (node.shadow) out += treeToHtml(node.shadow, depth + 1);
   for (const c of node.children) out += treeToHtml(c, depth + 1);
+  if (node.iframe) out += treeToHtml(node.iframe, depth + 1);
   out += `${pad}</${node.tag}>\n`;
+  return out;
+}
+
+function treeToText(node) {
+  if (!node) return "";
+  if (node.t === "text") return node.text;
+  if (node.t === "comment") return "";
+  let out = "";
+  if (node.shadow) out += treeToText(node.shadow);
+  for (const c of node.children) out += treeToText(c);
+  if (node.iframe) out += treeToText(node.iframe);
   return out;
 }
 
@@ -255,7 +291,15 @@ function writeIndex() {
   );
 }
 
-function scheduleIndex() {
+function scheduleIndex(immediate = false) {
+  if (immediate) {
+    if (indexTimer) {
+      clearTimeout(indexTimer);
+      indexTimer = null;
+    }
+    writeIndex();
+    return;
+  }
   if (indexTimer) return;
   indexTimer = setTimeout(() => {
     indexTimer = null;
@@ -278,6 +322,10 @@ function schedulePersist(tabId) {
       path.join(OUT_DIR, `live.${tabId}.html`),
       treeToHtml(snap),
     );
+    fs.writeFileSync(
+      path.join(OUT_DIR, `live.${tabId}.txt`),
+      treeToText(snap),
+    );
     scheduleIndex();
   }, 200);
   persistTimers.set(tabId, timer);
@@ -286,7 +334,7 @@ function schedulePersist(tabId) {
 function removeTab(tabId) {
   tabs.delete(tabId);
   persistTimers.delete(tabId);
-  for (const ext of ["json", "html"]) {
+  for (const ext of ["json", "html", "txt"]) {
     try {
       fs.unlinkSync(path.join(OUT_DIR, `live.${tabId}.${ext}`));
     } catch {
@@ -353,7 +401,8 @@ app.post("/deactivate", (req, res) => {
   if (tab) {
     tab.active = false;
     tab.lastSeen = Date.now();
-    scheduleIndex();
+    removeTab(tabId);
+    scheduleIndex(true);
   }
   res.json({ ok: true });
 });

@@ -62,8 +62,12 @@
   function serializeFull(node) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent;
-      if (!text || !text.trim()) return null;
-      return { id: getId(node), t: "text", text };
+      // Keep all text nodes (including whitespace-only) for fidelity
+      return { id: getId(node), t: "text", text: text || "" };
+    }
+    if (node.nodeType === Node.COMMENT_NODE) {
+      const text = node.textContent || "";
+      return { id: getId(node), t: "comment", text };
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return null;
     if (node.hasAttribute(UI_ATTR)) return null;
@@ -90,6 +94,25 @@
     if (node.shadowRoot) {
       out.shadowRootId = getId(node.shadowRoot);
       out.shadowRoot = serializeShadowRoot(node.shadowRoot);
+    }
+
+    // Traverse template content
+    if (node.tagName === "TEMPLATE" && node.content) {
+      for (const c of node.content.childNodes) {
+        const s = serializeFull(c);
+        if (s) out.children.push(s);
+      }
+    }
+
+    // Traverse same-origin iframes
+    if (node.tagName === "IFRAME") {
+      try {
+        if (node.contentDocument && node.contentDocument.documentElement) {
+          out.iframe = serializeFull(node.contentDocument.documentElement);
+        }
+      } catch (e) {
+        // cross-origin, skip
+      }
     }
 
     for (const c of node.childNodes) {
@@ -341,6 +364,24 @@
   } else {
     ensureToggle();
   }
+
+  // Drop tab from server on close/unload
+  function notifyClose() {
+    if (!broadcasting) return;
+    try {
+      GM_xmlhttpRequest({
+        method: "POST",
+        url: DEACTIVATE_URL,
+        data: JSON.stringify({ tabId: TAB_ID }),
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  window.addEventListener("pagehide", notifyClose, { capture: true });
+  window.addEventListener("beforeunload", notifyClose, { capture: true });
 
   console.log(
     "[dom-relay] live-sync active · toggle bottom-right to broadcast this tab",
