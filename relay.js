@@ -24,6 +24,7 @@ function getTab(tabId) {
     tab = {
       registry: new Map(),
       consoleEntries: [],
+      consoleBytes: 0,
       consoleClients: new Set(),
       rootId: null,
       url: null,
@@ -418,17 +419,25 @@ app.post("/deactivate", (req, res) => {
 });
 
 const CONSOLE_LIMIT = 200;
-const consoleLevels = new Set(["log", "info", "warn", "error", "debug"]);
+const consoleLevels = new Set(["log", "info", "warn", "error", "debug", "trace", "dir", "dirxml", "table", "group", "groupCollapsed"]);
 
 app.post("/console", (req, res) => {
   const { tabId, entries } = req.body || {};
   if (!Array.isArray(entries) || entries.length > 100 || !entries.every((entry) =>
     entry && consoleLevels.has(entry.level) && typeof entry.text === "string" &&
-    entry.text.length <= 2000 && Number.isFinite(entry.timestamp))) return res.sendStatus(400);
+    Number.isFinite(entry.timestamp))) return res.sendStatus(400);
   const tab = tabs.get(tabId);
   if (!tab?.active) return res.sendStatus(404);
   const batch = entries.map(({ level, text, timestamp }) => ({ level, text, timestamp }));
-  tab.consoleEntries = tab.consoleEntries.concat(batch).slice(-CONSOLE_LIMIT);
+  for (const entry of batch) {
+    const bytes = Buffer.byteLength(entry.text);
+    tab.consoleEntries.push(entry);
+    tab.consoleBytes += bytes;
+    while (tab.consoleEntries.length > CONSOLE_LIMIT ||
+        (tab.consoleEntries.length > 1 && tab.consoleBytes > 8 * 1024 * 1024)) {
+      tab.consoleBytes -= Buffer.byteLength(tab.consoleEntries.shift().text);
+    }
+  }
   const frame = `data: ${JSON.stringify(batch)}\n\n`;
   for (const client of tab.consoleClients) {
     if (client.writableLength > 256 * 1024) client.destroy();
@@ -456,11 +465,18 @@ app.get("/console", (req, res) => {
   res.set("Cache-Control", "no-store").type("html").send(`<!doctype html>
 <meta charset="utf-8">
 <title>Live console</title>
-<style>body{margin:24px;font:16px system-ui} pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<style>
+body { margin: 24px; font: 16px system-ui; }
+.line { margin: 0; padding: 6px 10px; border-bottom: 1px solid #e5e7eb; white-space: pre-wrap; overflow-wrap: anywhere; }
+.line.warn { background: #fff4ce; color: #664d03; }
+.line.error { background: #fce8e6; color: #a50e0e; }
+.line.info { background: #e8f0fe; color: #174ea6; }
+.line.debug, .line.trace { background: #f1f3f4; color: #3c4043; }
+</style>
 <a href="/">Back to tabs</a>
 <h1>Live console</h1>
 <p id="status" role="status">Connecting…</p>
-<pre id="entries"></pre>
+<div id="entries"></div>
 <script>
 const statusLine = document.getElementById("status");
 const output = document.getElementById("entries");
@@ -468,7 +484,12 @@ const stream = new EventSource("/console/stream" + location.search);
 let entries = [];
 function render(event, reset) {
   entries = (reset ? [] : entries).concat(JSON.parse(event.data)).slice(-${CONSOLE_LIMIT});
-  output.textContent = entries.map(entry => "[" + new Date(entry.timestamp).toLocaleTimeString() + "] " + entry.level + ": " + entry.text).join("\\n");
+  output.replaceChildren(...entries.map(entry => {
+    const row = document.createElement("pre");
+    row.classList.add("line", entry.level);
+    row.textContent = "[" + new Date(entry.timestamp).toLocaleTimeString() + "] " + entry.level + ": " + entry.text;
+    return row;
+  }));
 }
 stream.onopen = () => { statusLine.textContent = "Live"; };
 stream.onerror = () => { statusLine.textContent = "Disconnected"; };

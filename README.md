@@ -105,15 +105,26 @@ Update the installed userscript, restart the relay, and turn **relay on** in
 the page you want to watch. Open `http://localhost:8787` and click **console**
 next to that tab. The same switch enables both DOM and console broadcasting.
 
-The feed captures top-level page calls to `log`, `info`, `warn`, `error`, and
-`debug`, plus uncaught errors and unhandled promise rejections after you turn
-it on. Objects and functions appear as placeholders rather than being inspected.
-Earlier messages, workers, iframe logs, and browser-generated DevTools messages
-are not captured. Bursts can drop messages when the send queue fills.
+The feed captures common top-level page console calls (including failed
+assertions and traces), uncaught errors, rejected promises, and observable
+resource-load failures after you turn it on. Warnings have a yellow background,
+errors red, info blue, and debug and trace gray. Error stacks and source
+locations are included when the browser exposes them. Arguments are rendered
+as unredacted text snapshots, including nested own properties and Error stacks,
+causes, and custom fields. Getters are not invoked, cycles are marked, and
+browser-internal state is not inspected. This is not interactive DevTools
+object inspection.
+
+This is not a complete DevTools mirror: earlier messages, iframe and worker
+logs, and browser diagnostics that aren't exposed to the page are not
+captured. Bursts can drop messages when the send queue fills.
 
 `POST /console` accepts batches of `{ tabId, entries }`, where each entry is
 `{ level, timestamp, text }`. `GET /console/stream?tab=<id>` sends a `snapshot`
 followed by live batches over Server-Sent Events. The relay keeps the latest
-200 entries per active tab in memory only and clears them when the tab is
+200 entries per active tab in memory only (an 8 MiB text budget evicts older
+entries, but a single larger entry is kept whole) and clears them when the tab is
 removed. The server binds to IPv4 loopback; other local processes can access
-it. Only enable broadcasting on pages whose console output you want to share.
+it. There is no content redaction; credentials and other sensitive values in
+logs will be visible to local clients. Requests still have a 50 MB body limit.
+Only enable broadcasting on pages whose console output you want to share.
