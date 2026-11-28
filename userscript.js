@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         DOM Relay (live sync)
 // @namespace    local.dom-relay
-// @version      6.0
+// @version      6.1
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      localhost
 // @run-at       document-start
 // ==/UserScript==
@@ -240,14 +241,79 @@
     btn.setAttribute("aria-checked", broadcasting ? "true" : "false");
   }
 
+  let stopConsole = () => {};
+
+  function captureConsole() {
+    const page = unsafeWindow;
+    const target = page.console;
+    const restore = [];
+    let entries = [];
+    let request = null;
+    let active = true;
+    const preview = (value) => {
+      if (value === null) return "null";
+      if (typeof value === "object" || typeof value === "function") return `[${typeof value}]`;
+      return String(value).slice(0, 500);
+    };
+    const record = (level, args) => {
+      if (!active || entries.length >= 100) return;
+      entries.push({ level, timestamp: Date.now(), text: args.slice(0, 8).map(preview).join(" ").slice(0, 2000) });
+    };
+    for (const level of ["log", "info", "warn", "error", "debug"]) {
+      const original = target[level];
+      if (typeof original !== "function") continue;
+      const wrapper = function (...args) {
+        const result = Reflect.apply(original, target, args);
+        try { record(level, args); } catch { /* capture must not break logging */ }
+        return result;
+      };
+      // Firefox's userscript sandbox may need an explicit cross-compartment export.
+      try {
+        const installed = typeof exportFunction === "function" ? exportFunction(wrapper, page) : wrapper;
+        target[level] = installed;
+        restore.push(() => { if (target[level] === installed) target[level] = original; });
+      } catch { /* console method unavailable for wrapping */ }
+    }
+    const error = (event) => { if (event.message) record("error", [event.message]); };
+    const rejection = (event) => record("error", ["Unhandled rejection:", event.reason]);
+    window.addEventListener("error", error);
+    window.addEventListener("unhandledrejection", rejection);
+    const timer = setInterval(() => {
+      if (!entries.length || request) return;
+      const batch = entries;
+      entries = [];
+      request = GM_xmlhttpRequest({
+        method: "POST",
+        url: "http://localhost:8787/console",
+        headers: { "Content-Type": "application/json" },
+        data: JSON.stringify({ tabId: TAB_ID, entries: batch }),
+        timeout: 5000,
+        onloadend: () => { request = null; },
+        onload: () => { request = null; },
+        onerror: () => { request = null; },
+        ontimeout: () => { request = null; },
+      });
+    }, FLUSH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      request?.abort?.();
+      window.removeEventListener("error", error);
+      window.removeEventListener("unhandledrejection", rejection);
+      for (const undo of restore) { try { undo(); } catch { /* page locked method */ } }
+    };
+  }
+
   function setBroadcasting(on) {
     if (on === broadcasting) return;
     broadcasting = on;
     updateToggleUI();
     if (on) {
       sendInit();
+      if (window.top === window) stopConsole = captureConsole();
       startHeartbeat();
     } else {
+      stopConsole();
       pendingOps = [];
       stopHeartbeat();
       GM_xmlhttpRequest({
@@ -368,6 +434,7 @@
   // Drop tab from server on close/unload
   function notifyClose() {
     if (!broadcasting) return;
+    stopConsole();
     try {
       GM_xmlhttpRequest({
         method: "POST",
