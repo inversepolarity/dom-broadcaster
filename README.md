@@ -98,3 +98,22 @@ time, with links to each tab's HTML and JSON mirror. It auto-refreshes every
 ├── package.json
 └── .gitignore
 ```
+
+## Live console
+
+Update the installed userscript, restart the relay, and turn **relay on** in
+the page you want to watch. Open `http://localhost:8787` and click **console**
+next to that tab. The same switch enables both DOM and console broadcasting.
+
+The feed captures top-level page calls to `log`, `info`, `warn`, `error`, and
+`debug`, plus uncaught errors and unhandled promise rejections after you turn
+it on. Objects and functions appear as placeholders rather than being inspected.
+Earlier messages, workers, iframe logs, and browser-generated DevTools messages
+are not captured. Bursts can drop messages when the send queue fills.
+
+`POST /console` accepts batches of `{ tabId, entries }`, where each entry is
+`{ level, timestamp, text }`. `GET /console/stream?tab=<id>` sends a `snapshot`
+followed by live batches over Server-Sent Events. The relay keeps the latest
+200 entries per active tab in memory only and clears them when the tab is
+removed. The server binds to IPv4 loopback; other local processes can access
+it. Only enable broadcasting on pages whose console output you want to share.

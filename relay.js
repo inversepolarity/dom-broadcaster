@@ -8,6 +8,10 @@ const TAB_TTL_MS = 5 * 60 * 1000; // drop tabs that go quiet for 5 minutes
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const app = express();
+app.use((req, res, next) => {
+  if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(req.headers.host || "")) return res.sendStatus(403);
+  next();
+});
 app.use(express.json({ limit: "50mb" }));
 
 // Every tab relays independently to its own mirror file.
@@ -19,6 +23,8 @@ function getTab(tabId) {
   if (!tab) {
     tab = {
       registry: new Map(),
+      consoleEntries: [],
+      consoleClients: new Set(),
       rootId: null,
       url: null,
       active: false,
@@ -229,6 +235,7 @@ function renderIndex() {
         <td>
           <a href="/current.html?tab=${href}" target="_blank">html</a>
           <a href="/current?tab=${href}">json</a>
+          <a href="/console?tab=${href}">console</a>
         </td>
       </tr>`;
     })
@@ -332,6 +339,9 @@ function schedulePersist(tabId) {
 }
 
 function removeTab(tabId) {
+  for (const client of tabs.get(tabId)?.consoleClients || []) {
+    client.end("event: stopped\ndata: {}\n\n");
+  }
   tabs.delete(tabId);
   persistTimers.delete(tabId);
   for (const ext of ["json", "html", "txt"]) {
@@ -407,6 +417,71 @@ app.post("/deactivate", (req, res) => {
   res.json({ ok: true });
 });
 
+const CONSOLE_LIMIT = 200;
+const consoleLevels = new Set(["log", "info", "warn", "error", "debug"]);
+
+app.post("/console", (req, res) => {
+  const { tabId, entries } = req.body || {};
+  if (!Array.isArray(entries) || entries.length > 100 || !entries.every((entry) =>
+    entry && consoleLevels.has(entry.level) && typeof entry.text === "string" &&
+    entry.text.length <= 2000 && Number.isFinite(entry.timestamp))) return res.sendStatus(400);
+  const tab = tabs.get(tabId);
+  if (!tab?.active) return res.sendStatus(404);
+  const batch = entries.map(({ level, text, timestamp }) => ({ level, text, timestamp }));
+  tab.consoleEntries = tab.consoleEntries.concat(batch).slice(-CONSOLE_LIMIT);
+  const frame = `data: ${JSON.stringify(batch)}\n\n`;
+  for (const client of tab.consoleClients) {
+    if (client.writableLength > 256 * 1024) client.destroy();
+    else client.write(frame);
+  }
+  res.sendStatus(204);
+});
+
+app.get("/console/stream", (req, res) => {
+  const tab = tabs.get(req.query.tab);
+  if (!tab?.active) return res.sendStatus(404);
+  if (tab.consoleClients.size >= 16) return res.sendStatus(429);
+  res.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+  res.write(`event: snapshot\ndata: ${JSON.stringify(tab.consoleEntries)}\n\n`);
+  tab.consoleClients.add(res);
+  const heartbeat = setInterval(() => { if (res.writableLength > 256 * 1024) res.destroy(); else res.write(": ping\n\n"); }, 15000);
+  res.on("close", () => {
+    clearInterval(heartbeat);
+    tab.consoleClients.delete(res);
+  });
+});
+
+app.get("/console", (req, res) => {
+  if (!tabs.get(req.query.tab)?.active) return res.sendStatus(404);
+  res.set("Cache-Control", "no-store").type("html").send(`<!doctype html>
+<meta charset="utf-8">
+<title>Live console</title>
+<style>body{margin:24px;font:16px system-ui} pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<a href="/">Back to tabs</a>
+<h1>Live console</h1>
+<p id="status" role="status">Connecting…</p>
+<pre id="entries"></pre>
+<script>
+const statusLine = document.getElementById("status");
+const output = document.getElementById("entries");
+const stream = new EventSource("/console/stream" + location.search);
+let entries = [];
+function render(event, reset) {
+  entries = (reset ? [] : entries).concat(JSON.parse(event.data)).slice(-${CONSOLE_LIMIT});
+  output.textContent = entries.map(entry => "[" + new Date(entry.timestamp).toLocaleTimeString() + "] " + entry.level + ": " + entry.text).join("\\n");
+}
+stream.onopen = () => { statusLine.textContent = "Live"; };
+stream.onerror = () => { statusLine.textContent = "Disconnected"; };
+stream.onmessage = event => render(event, false);
+stream.addEventListener("snapshot", event => render(event, true));
+stream.addEventListener("stopped", () => {
+  stream.close();
+  statusLine.textContent = "Broadcast stopped";
+  output.textContent = "";
+});
+</script>`);
+});
+
 app.get("/tabs", (req, res) => {
   res.json(
     [...tabs.entries()].map(([id, t]) => ({
@@ -437,7 +512,7 @@ app.get("/current.html", (req, res) => {
   res.type("text/plain").send(treeToHtml(buildTree(tab.rootId, tab.registry)));
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, "127.0.0.1", () => {
   console.log(`dom-relay server on http://localhost:${PORT}`);
   console.log(`  per-tab mirrors at ./mirror/live.<tabId>.json|.html`);
   console.log(`  tab index at ./mirror/tabs.json · list via GET /tabs`);
