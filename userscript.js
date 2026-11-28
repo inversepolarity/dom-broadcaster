@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DOM Relay (live sync)
 // @namespace    local.dom-relay
-// @version      6.1
+// @version      6.3
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -250,21 +250,86 @@
     let entries = [];
     let request = null;
     let active = true;
-    const preview = (value) => {
-      if (value === null) return "null";
-      if (typeof value === "object" || typeof value === "function") return `[${typeof value}]`;
-      return String(value).slice(0, 500);
-    };
+    const stackGetters = new Set([Error, page.Error].filter(Boolean).map((Constructor) =>
+      Object.getOwnPropertyDescriptor(new Constructor(), "stack")?.get).filter(Boolean));
+
+    // Snapshot own properties at log time. Inspect descriptors rather than
+    // executing getters or calling an object's toJSON/toString methods.
+    function renderValue(value, ancestors = new WeakSet(), nested = false) {
+      const type = typeof value;
+      if (type === "string") return nested ? JSON.stringify(value) : value;
+      if (type === "bigint") return `${value}n`;
+      if (type === "number" && Object.is(value, -0)) return "-0";
+      if (value === null || (type !== "object" && type !== "function")) return String(value);
+      if (ancestors.has(value)) return "[Circular]";
+      ancestors.add(value);
+      try {
+        const fields = [];
+        let kind = Array.isArray(value) ? "Array" : "";
+        const proto = Object.getPrototypeOf(value);
+        const constructor = proto && Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+        if (!kind && typeof constructor === "function") {
+          kind = Object.getOwnPropertyDescriptor(constructor, "name")?.value || "";
+        }
+        if (kind === "Map") {
+          for (const [key, item] of Map.prototype.entries.call(value)) {
+            fields.push(`${renderValue(key, ancestors, true)} => ${renderValue(item, ancestors, true)}`);
+          }
+        } else if (kind === "Set") {
+          for (const item of Set.prototype.values.call(value)) fields.push(renderValue(item, ancestors, true));
+        } else if (kind === "Date") {
+          const time = Date.prototype.getTime.call(value);
+          fields.push(Number.isNaN(time) ? "Invalid Date" : new Date(time).toISOString());
+        }
+        for (const key of Reflect.ownKeys(value)) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, key);
+          if (!descriptor) continue;
+          const name = typeof key === "symbol" ? `[${String(key)}]` : JSON.stringify(key);
+          const nativeStack = key === "stack" && stackGetters.has(descriptor.get);
+          const text = "value" in descriptor || nativeStack
+            ? renderValue(nativeStack ? Reflect.apply(descriptor.get, value, []) : descriptor.value, ancestors, key !== "stack")
+            : descriptor.get && descriptor.set ? "[Getter/Setter]" : descriptor.get ? "[Getter]" : "[Setter]";
+          fields.push(`${name}: ${text}`);
+        }
+        return `${kind && kind !== "Object" ? kind + " " : ""}{${fields.length ? " " + fields.join(", ") + " " : ""}}`;
+      } catch {
+        return "[Unavailable]";
+      } finally {
+        ancestors.delete(value);
+      }
+    }
+
     const record = (level, args) => {
-      if (!active || entries.length >= 100) return;
-      entries.push({ level, timestamp: Date.now(), text: args.slice(0, 8).map(preview).join(" ").slice(0, 2000) });
+      if (!active || entries.length >= 500) return;
+      let index = 1;
+      const formatted = typeof args[0] === "string" && args.length > 1;
+      const head = formatted ? args[0].replace(/%[%sdifoOc]/g, (token) => {
+        if (token === "%%") return "%";
+        if (index >= args.length) return token;
+        const value = args[index++];
+        if (token === "%c") return typeof value === "string" ? "" : renderValue(value);
+        if (/^%[dif]$/.test(token) && (value === null || typeof value !== "object" && typeof value !== "function")) {
+          const parse = token === "%f" ? parseFloat : parseInt;
+          return String(parse(renderValue(value), 10));
+        }
+        return renderValue(value);
+      }) : "";
+      const parts = args.slice(formatted ? index : 0).map((value) => renderValue(value));
+      if (formatted) parts.unshift(head);
+      entries.push({ level, timestamp: Date.now(), text: parts.join(" ") });
     };
-    for (const level of ["log", "info", "warn", "error", "debug"]) {
+    for (const level of ["log", "info", "warn", "error", "debug", "assert", "trace", "dir", "dirxml", "table", "group", "groupCollapsed"]) {
       const original = target[level];
       if (typeof original !== "function") continue;
       const wrapper = function (...args) {
         const result = Reflect.apply(original, target, args);
-        try { record(level, args); } catch { /* capture must not break logging */ }
+        try {
+          if (level === "assert") {
+            if (!args[0]) record("error", ["Assertion failed:", ...args.slice(1)]);
+          } else if (level === "trace") {
+            if (active) record(level, [...args, new Error("Trace")]);
+          } else record(level, args);
+        } catch { /* capture must not break logging */ }
         return result;
       };
       // Firefox's userscript sandbox may need an explicit cross-compartment export.
@@ -274,19 +339,37 @@
         restore.push(() => { if (target[level] === installed) target[level] = original; });
       } catch { /* console method unavailable for wrapping */ }
     }
-    const error = (event) => { if (event.message) record("error", [event.message]); };
-    const rejection = (event) => record("error", ["Unhandled rejection:", event.reason]);
-    window.addEventListener("error", error);
-    window.addEventListener("unhandledrejection", rejection);
+    const error = (event) => {
+      if (event.message) {
+        const source = event.filename ? `${event.filename}:${event.lineno}:${event.colno}` : "";
+        record("error", event.error ? ["Uncaught", event.error, source] : [event.message, source]);
+      } else if (event.target !== window && event.target !== page) {
+        const url = event.target?.currentSrc || event.target?.src || event.target?.href;
+        if (url) record("error", ["Failed to load resource:", url]);
+      }
+    };
+    const rejection = (event) => record("error", ["Uncaught (in promise)", event.reason]);
+    window.addEventListener("error", error, true);
+    window.addEventListener("unhandledrejection", rejection, true);
     const timer = setInterval(() => {
       if (!entries.length || request) return;
-      const batch = entries;
-      entries = [];
+      // Keep large entries whole, but avoid combining them into an oversized request.
+      const batch = [];
+      let bytes = 0;
+      const encoder = new TextEncoder();
+      while (batch.length < 100 && entries.length) {
+        const json = JSON.stringify(entries[0]);
+        const size = encoder.encode(json).length + 1;
+        if (batch.length && bytes + size > 1024 * 1024) break;
+        batch.push(json);
+        bytes += size;
+        entries.shift();
+      }
       request = GM_xmlhttpRequest({
         method: "POST",
         url: "http://localhost:8787/console",
         headers: { "Content-Type": "application/json" },
-        data: JSON.stringify({ tabId: TAB_ID, entries: batch }),
+        data: `{"tabId":${JSON.stringify(TAB_ID)},"entries":[${batch.join(",")}]}`,
         timeout: 5000,
         onloadend: () => { request = null; },
         onload: () => { request = null; },
@@ -298,8 +381,8 @@
       active = false;
       clearInterval(timer);
       request?.abort?.();
-      window.removeEventListener("error", error);
-      window.removeEventListener("unhandledrejection", rejection);
+      window.removeEventListener("error", error, true);
+      window.removeEventListener("unhandledrejection", rejection, true);
       for (const undo of restore) { try { undo(); } catch { /* page locked method */ } }
     };
   }
